@@ -662,8 +662,11 @@ def phase_b_worker(cfg: Dict) -> List[Dict]:
     pika = UCIEngine(cfg["pikafish_exe"], pika_opts, label="pikafish-relabel")
     rows: List[Dict] = []
     nodes = cfg["relabel_nodes"]
+    deadline = cfg.get("relabel_deadline", 0.0)
     try:
         for idx, it in enumerate(items):
+            if deadline > 0.0 and time.monotonic() >= deadline:
+                break
             if idx % 200 == 0 and idx > 0:
                 pika.newgame()
             try:
@@ -727,6 +730,7 @@ def main() -> None:
     ap.add_argument("--play-minutes", type=float, default=30.0)
     ap.add_argument("--max-relabel", type=int, default=25000)
     ap.add_argument("--relabel-nodes", type=int, default=40000)
+    ap.add_argument("--max-relabel-minutes", type=float, default=0.0, help="Optional Phase B time budget (0=unlimited)")
     ap.add_argument("--amber-handicap-nodes", type=int, default=20000)
     ap.add_argument("--pika-handicap-nodes", type=int, default=8000)
     ap.add_argument("--selfplay-nodes", type=int, default=15000)
@@ -804,6 +808,7 @@ def main() -> None:
         flush=True,
     )
     t_b0 = time.time()
+    relabel_deadline = (time.monotonic() + args.max_relabel_minutes * 60.0) if args.max_relabel_minutes > 0.0 else 0.0
     chunks: List[List[Dict]] = [[] for _ in range(args.workers)]
     for i, it in enumerate(selected):
         chunks[i % args.workers].append(it)
@@ -814,6 +819,7 @@ def main() -> None:
             "pikafish_exe": args.pikafish_exe,
             "pikafish_nnue": args.pikafish_nnue,
             "relabel_nodes": args.relabel_nodes,
+            "relabel_deadline": relabel_deadline,
         }
         for ch in chunks
     ]
