@@ -1,0 +1,211 @@
+name: Cloud DAgger Mining & Relabeling (Amber v5.3.1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Number of parallel shards (max 20)"
+        required: false
+        default: "20"
+      play_minutes:
+        description: "Phase A self-play/handicap minutes per shard"
+        required: false
+        default: "25"
+      max_relabel_per_shard:
+        description: "Max positions to relabel per shard"
+        required: false
+        default: "20000"
+      relabel_nodes:
+        description: "Pikafish relabel nodes per position"
+        required: false
+        default: "40000"
+      amber_nnue_url:
+        description: "Direct download URL for yijing-tianshu.nnue (optional, defaults to repo release v5.3.1)"
+        required: false
+        default: ""
+
+jobs:
+  mine:
+    name: Mine Shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Check shard limit
+        id: check
+        run: |
+          if [ "${{ matrix.shard }}" -ge "${{ inputs.shards || '20' }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Setup Python
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps & p7zip
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full curl
+          pip install -q numpy pyarrow
+
+      - name: Build Amber Linux engine
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          cd engine-src
+          if [ ! -f embedded_nnue.gz ]; then
+            : > embedded_nnue.gz
+          fi
+          if [ ! -f embedded_pro_nnue.gz ]; then
+            : > embedded_pro_nnue.gz
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/yijing-engine" .
+          chmod +x "$RUNNER_TEMP/yijing-engine"
+          ls -lh "$RUNNER_TEMP/yijing-engine"
+
+      - name: Download Amber NNUE weights
+        if: steps.check.outputs.skip != 'true'
+        env:
+          CUSTOM_URL: ${{ inputs.amber_nnue_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$CUSTOM_URL" ]; then
+            URL="$CUSTOM_URL"
+          else
+            URL="https://github.com/${REPO}/releases/download/v5.3.1/yijing-tianshu.nnue"
+          fi
+          echo "Downloading Amber NNUE from: $URL"
+          curl -fSL "$URL" -o "$RUNNER_TEMP/yijing-tianshu.nnue"
+          ls -lh "$RUNNER_TEMP/yijing-tianshu.nnue"
+
+      - name: Download & extract Pikafish 2026-09-06
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pika"
+          curl -fSL "https://github.com/official-pikafish/Pikafish/releases/download/Pikafish-2026-09-06/Pikafish.2026-09-06.7z" \
+            -o "$RUNNER_TEMP/pikafish.7z"
+          7z x "$RUNNER_TEMP/pikafish.7z" -o"$RUNNER_TEMP/pika" -y >/dev/null
+          NNUE=$(find "$RUNNER_TEMP/pika" -name "*.nnue" | head -n 1)
+          echo "PIKA_NNUE=$NNUE" >> "$GITHUB_ENV"
+
+          # Select best CPU-compatible Linux Pikafish binary via runtime uciok probe
+          PICK=""
+          ALL_CANDS=$(find "$RUNNER_TEMP/pika" -type f \
+            ! -name "*.exe" ! -name "*.nnue" ! -name "*.txt" ! -name "*.md" ! -name "*.7z" \
+            ! -iname "*windows*" ! -iname "*win64*" ! -iname "*win32*" \
+            ! -iname "*macos*" ! -iname "*darwin*" ! -iname "*apple*" \
+            ! -iname "*android*" ! -iname "*armv*" ! -iname "*aarch64*" ! -iname "*neon*" \
+            | sort)
+          for pat in vnni512 avx512 bmi2 avx2 sse41 popcnt x86-64 modern base ""; do
+            for CAND in $ALL_CANDS; do
+              if [ -n "$pat" ] && ! echo "$CAND" | grep -qi "$pat"; then continue; fi
+              chmod +x "$CAND" || continue
+              if timeout 5 bash -c 'printf "uci\nquit\n" | "$1" 2>/dev/null | grep -q "uciok"' _ "$CAND"; then
+                PICK="$CAND"
+                break 2
+              fi
+            done
+          done
+          if [ -z "$PICK" ]; then
+            echo "ERROR: No runnable Pikafish binary found. Archive contents:"
+            find "$RUNNER_TEMP/pika" -maxdepth 4
+            exit 1
+          fi
+          echo "Selected Pikafish: $PICK (NNUE: $NNUE)"
+          echo "PIKA_EXE=$PICK" >> "$GITHUB_ENV"
+
+      - name: Run Cloud DAgger Shard ${{ matrix.shard }}
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          CPUS=$(nproc)
+          WORKERS=$(( CPUS > 4 ? 4 : CPUS ))
+          [ "$WORKERS" -lt 1 ] && WORKERS=1
+          BLACKLIST=""
+          if [ -f "benchmarks/openings.json" ]; then
+            BLACKLIST="benchmarks/openings.json"
+          elif [ -f "datasets/benchmarks/openings.json" ]; then
+            BLACKLIST="datasets/benchmarks/openings.json"
+          fi
+          python3 tools/cloud_dagger/cloud_dagger_worker.py \
+            --shard "${{ matrix.shard }}" \
+            --shards "${{ inputs.shards || '20' }}" \
+            --amber-exe "$RUNNER_TEMP/yijing-engine" \
+            --amber-nnue "$RUNNER_TEMP/yijing-tianshu.nnue" \
+            --pikafish-exe "$PIKA_EXE" \
+            --pikafish-nnue "$PIKA_NNUE" \
+            --blacklist "$BLACKLIST" \
+            --out-dir "$RUNNER_TEMP/dagger_out" \
+            --workers "$WORKERS" \
+            --play-minutes "${{ inputs.play_minutes || '25' }}" \
+            --max-relabel "${{ inputs.max_relabel_per_shard || '20000' }}" \
+            --relabel-nodes "${{ inputs.relabel_nodes || '40000' }}"
+
+      - name: Upload shard artifact
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dagger-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/dagger_out/
+          retention-days: 7
+
+  merge:
+    name: Merge Shards & Generate Diagnosis
+    needs: mine
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps
+        run: pip install -q numpy pyarrow
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dagger-shard-*
+          path: shards_in
+          merge-multiple: false
+
+      - name: Merge & diagnose
+        run: |
+          BLACKLIST=""
+          if [ -f "benchmarks/openings.json" ]; then
+            BLACKLIST="benchmarks/openings.json"
+          fi
+          python3 tools/cloud_dagger/merge_dagger.py \
+            --input-dir shards_in \
+            --out-dir dagger_final \
+            --blacklist "$BLACKLIST"
+
+      - name: Upload final merged dataset & diagnosis
+        uses: actions/upload-artifact@v4
+        with:
+          name: amber-v531-cloud-dagger-final
+          path: dagger_final/
+          retention-days: 30

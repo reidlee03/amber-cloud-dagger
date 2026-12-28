@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.nnue
+*.exe
+*.7z
+*.parquet
+shards_in/
+dagger_final/
