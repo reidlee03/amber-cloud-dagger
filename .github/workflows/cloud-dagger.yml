@@ -1,4 +1,4 @@
-name: Cloud DAgger Mining & Relabeling (Amber v5.3.1)
+name: Cloud DAgger Mining & Relabeling (Amber)
 
 on:
   workflow_dispatch:
@@ -10,17 +10,29 @@ on:
       play_minutes:
         description: "Phase A self-play/handicap minutes per shard"
         required: false
-        default: "25"
+        default: "55"
       max_relabel_per_shard:
         description: "Max positions to relabel per shard"
         required: false
-        default: "20000"
+        default: "55000"
       relabel_nodes:
         description: "Pikafish relabel nodes per position"
         required: false
         default: "40000"
+      max_relabel_minutes:
+        description: "Phase B time budget in minutes (stops cleanly and saves partial shard)"
+        required: false
+        default: "210"
+      seed:
+        description: "Random seed for this run"
+        required: false
+        default: "20261229"
+      run_tag:
+        description: "Unique artifact tag for this run"
+        required: false
+        default: "v540_r7"
       amber_nnue_url:
-        description: "Direct download URL for yijing-tianshu.nnue (optional, defaults to repo release v5.3.1)"
+        description: "Direct download URL for yijing-tianshu.nnue (optional, defaults to repo release v5.4.0)"
         required: false
         default: ""
 
@@ -28,7 +40,7 @@ jobs:
   mine:
     name: Mine Shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
@@ -90,7 +102,7 @@ jobs:
           if [ -n "$CUSTOM_URL" ]; then
             URL="$CUSTOM_URL"
           else
-            URL="https://github.com/${REPO}/releases/download/v5.3.1/yijing-tianshu.nnue"
+            URL="https://github.com/${REPO}/releases/download/v5.4.0/yijing-tianshu.nnue"
           fi
           echo "Downloading Amber NNUE from: $URL"
           curl -fSL "$URL" -o "$RUNNER_TEMP/yijing-tianshu.nnue"
@@ -154,15 +166,17 @@ jobs:
             --blacklist "$BLACKLIST" \
             --out-dir "$RUNNER_TEMP/dagger_out" \
             --workers "$WORKERS" \
-            --play-minutes "${{ inputs.play_minutes || '25' }}" \
-            --max-relabel "${{ inputs.max_relabel_per_shard || '20000' }}" \
-            --relabel-nodes "${{ inputs.relabel_nodes || '40000' }}"
+            --play-minutes "${{ inputs.play_minutes || '55' }}" \
+            --max-relabel "${{ inputs.max_relabel_per_shard || '55000' }}" \
+            --relabel-nodes "${{ inputs.relabel_nodes || '40000' }}" \
+            --max-relabel-minutes "${{ inputs.max_relabel_minutes || '210' }}" \
+            --seed "${{ inputs.seed || '20261229' }}"
 
       - name: Upload shard artifact
         if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: dagger-shard-${{ matrix.shard }}
+          name: dagger-${{ inputs.run_tag || 'v540_r7' }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/dagger_out/
           retention-days: 7
 
@@ -188,7 +202,7 @@ jobs:
       - name: Download all shard artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: dagger-shard-*
+          pattern: dagger-${{ inputs.run_tag || 'v540_r7' }}-shard-*
           path: shards_in
           merge-multiple: false
 
@@ -201,11 +215,12 @@ jobs:
           python3 tools/cloud_dagger/merge_dagger.py \
             --input-dir shards_in \
             --out-dir dagger_final \
-            --blacklist "$BLACKLIST"
+            --blacklist "$BLACKLIST" \
+            --out-name "hard_positions_${{ inputs.run_tag || 'v540_r7' }}.parquet"
 
       - name: Upload final merged dataset & diagnosis
         uses: actions/upload-artifact@v4
         with:
-          name: amber-v531-cloud-dagger-final
+          name: amber-${{ inputs.run_tag || 'v540_r7' }}-cloud-dagger-final
           path: dagger_final/
           retention-days: 30
