@@ -81,6 +81,7 @@ type Worker struct {
 	evalStack  [MaxPly + 4]int
 	moveStack  [MaxPly + 4]Move
 	doubleExt  [MaxPly + 4]int
+	cutoffCnt  [MaxPly + 4]int
 	killers    [MaxPly + 4][2]Move
 	counters   [90][90]Move
 	history    [2][90][90]int32
@@ -498,6 +499,10 @@ func (se *SearchEngine) searchPrepared(rootPos *Position, lim SearchLimits) Sear
 		w.verifyPly = 0
 		w.excludedCnt = 0
 		w.doubleExt[0] = 0
+		w.cutoffCnt[0] = 0
+		w.cutoffCnt[1] = 0
+		w.killers = [MaxPly + 4][2]Move{}
+		w.order.lowPlyHist = [lowPlyMax][90][90]int16{}
 		w.partialValid = false
 		w.completedDepth = 0
 		w.completedScore = -ScoreInfinite
@@ -1038,6 +1043,7 @@ func (w *Worker) searchRoot(depth int, alpha, beta int, allowAbort bool) int {
 		if !w.pos.MakeMove(m) {
 			continue
 		}
+		w.engine.TT.Prefetch(w.pos.Hash)
 		if w.tickNode(allowAbort) {
 			w.pos.UnmakeMove(m)
 			return bestScore
@@ -1248,6 +1254,8 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 		w.evalStack[ply] = staticEval
 		if ply >= 2 && w.evalStack[ply-2] != ScoreNone {
 			improving = staticEval > w.evalStack[ply-2]
+		} else if ply >= 4 && w.evalStack[ply-4] != ScoreNone {
+			improving = staticEval > w.evalStack[ply-4]
 		}
 		eval = staticEval
 		if ttHit && ttScore != ScoreNone && ttScore > -ScoreMateMax && ttScore < ScoreMateMax {
@@ -1292,6 +1300,7 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 			}
 			nDepth := max(0, depth-R)
 			w.pos.MakeNullMove()
+			w.engine.TT.Prefetch(w.pos.Hash)
 			w.markAccNull(ply)
 			w.moveStack[ply] = NoMove
 			w.order.stack[ply] = 0
@@ -1358,6 +1367,7 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 					if !w.pos.MakeMove(pm) {
 						continue
 					}
+					w.engine.TT.Prefetch(w.pos.Hash)
 					if w.tickNode(allowAbort) {
 						w.pos.UnmakeMove(pm)
 						return 0
@@ -1395,6 +1405,9 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 	}
 
 	// 7. Staged Move Picker (TT -> Good Captures -> Killers/Counter -> Quiets -> Bad Captures)
+	w.killers[ply+1][0] = NoMove
+	w.killers[ply+1][1] = NoMove
+	w.cutoffCnt[ply+1] = 0
 	prevMove := NoMove
 	if ply > 0 {
 		prevMove = w.moveStack[ply-1]
@@ -1504,6 +1517,7 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 		if !w.pos.MakeMove(m) {
 			continue
 		}
+		w.engine.TT.Prefetch(w.pos.Hash)
 		givesCheck := w.pos.HistoryCheck[w.pos.GamePly]
 
 		// Fallback post-MakeMove check for pruned candidates that might have given check or stalemated.
@@ -1565,6 +1579,9 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 						r -= 1024
 					}
 					if !improving {
+						r += 1024
+					}
+					if w.cutoffCnt[ply+1] > 3 {
 						r += 1024
 					}
 					if isQuiet {
@@ -1638,6 +1655,7 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 					w.pvLen[ply] = 1 + cLen
 				}
 				if score >= beta {
+					w.cutoffCnt[ply]++
 					bonus := min(int32(2200), int32(190*depth-140))
 					if bonus < 64 {
 						bonus = 64
@@ -1813,6 +1831,7 @@ func (w *Worker) qsearch(ply int, alpha, beta int, qply int, allowAbort, tryChec
 		if !w.pos.MakeMove(m) {
 			continue
 		}
+		w.engine.TT.Prefetch(w.pos.Hash)
 		hasLegalMove = true
 		givesCheck := w.pos.HistoryCheck[w.pos.GamePly]
 		if !inCheck && capP == EmptyPiece && !givesCheck {
@@ -1836,6 +1855,7 @@ func (w *Worker) qsearch(ply int, alpha, beta int, qply int, allowAbort, tryChec
 
 		w.markAccChild(ply, movedP, from, to, capP)
 		w.moveStack[ply] = m
+		w.order.stack[ply] = moveIndex(movedP, to)
 
 		score := -w.qsearch(ply+1, -beta, -alpha, qply+1, allowAbort, false)
 		w.pos.UnmakeMove(m)
