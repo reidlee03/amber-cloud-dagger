@@ -25,7 +25,9 @@ type Position struct {
 	RankOcc     [10]uint16   // 9-bit occupancy per row
 	FileOcc     [9]uint16    // 10-bit occupancy per col
 	KingSq      [2]uint8
-	MajorCount  [2]uint8 // Chariot + Horse + Cannon count
+	MajorCount  [2]uint8      // Chariot + Horse + Cannon count
+	MajorBB     [2][2]uint64  // Chariot + Horse + Cannon 90-bit bitboard per side
+	PieceBB     [16][2]uint64 // Per-piece 90-bit bitboard (indexed by piece 1..15)
 	Side        int
 	Halfmove    uint16
 	Fullmove    uint16
@@ -55,6 +57,7 @@ func (pos *Position) putPiece(p uint8, sq int) {
 
 	pos.Board[sq] = p
 	pos.ColorBB[color][sq>>6] |= uint64(1) << (sq & 63)
+	pos.PieceBB[p][sq>>6] |= uint64(1) << (sq & 63)
 	pos.RankOcc[r] |= uint16(1) << c
 	pos.FileOcc[c] |= uint16(1) << r
 	pos.Hash ^= ZobristPiece[p][sq]
@@ -64,6 +67,7 @@ func (pos *Position) putPiece(p uint8, sq int) {
 		pos.StructHash ^= ZobristPiece[p][sq]
 	} else if pt == PtChariot || pt == PtHorse || pt == PtCannon {
 		pos.MajorCount[color]++
+		pos.MajorBB[color][sq>>6] |= uint64(1) << (sq & 63)
 		pos.NonPawnHash[color] ^= ZobristPiece[p][sq]
 	} else {
 		pos.StructHash ^= ZobristPiece[p][sq]
@@ -729,6 +733,7 @@ func (pos *Position) MakeMove(m Move) bool {
 		capPt := PieceTypeOf(capP)
 		if capPt == PtChariot || capPt == PtHorse || capPt == PtCannon {
 			pos.MajorCount[opp]--
+			pos.MajorBB[opp][to>>6] &^= uint64(1) << (to & 63)
 		}
 	} else {
 		pos.RankOcc[tr] |= uint16(1) << tc
@@ -759,6 +764,7 @@ func (pos *Position) MakeMove(m Move) bool {
 			capPt := PieceTypeOf(capP)
 			if capPt == PtChariot || capPt == PtHorse || capPt == PtCannon {
 				pos.MajorCount[opp]++
+				pos.MajorBB[opp][to>>6] |= uint64(1) << (to & 63)
 			}
 		} else {
 			pos.RankOcc[tr] &^= uint16(1) << tc
@@ -768,13 +774,18 @@ func (pos *Position) MakeMove(m Move) bool {
 	}
 
 	pos.Hash = h
+	pos.PieceBB[p][from>>6] &^= uint64(1) << (from & 63)
+	pos.PieceBB[p][to>>6] |= uint64(1) << (to & 63)
 	movedPt := PieceTypeOf(p)
 	if movedPt == PtChariot || movedPt == PtHorse || movedPt == PtCannon {
+		pos.MajorBB[side][from>>6] &^= uint64(1) << (from & 63)
+		pos.MajorBB[side][to>>6] |= uint64(1) << (to & 63)
 		pos.NonPawnHash[side] ^= ZobristPiece[p][from] ^ ZobristPiece[p][to]
 	} else {
 		pos.StructHash ^= ZobristPiece[p][from] ^ ZobristPiece[p][to]
 	}
 	if capP != EmptyPiece {
+		pos.PieceBB[capP][to>>6] &^= uint64(1) << (to & 63)
 		capPt := PieceTypeOf(capP)
 		if capPt == PtChariot || capPt == PtHorse || capPt == PtCannon {
 			pos.NonPawnHash[opp] ^= ZobristPiece[capP][to]
@@ -820,11 +831,17 @@ func (pos *Position) UnmakeMove(m Move) {
 	fr, fc := int(SqRow[from]), int(SqCol[from])
 	tr, tc := int(SqRow[to]), int(SqCol[to])
 
-	if PieceTypeOf(p) == PtKing {
+	movedPt := PieceTypeOf(p)
+	if movedPt == PtKing {
 		pos.KingSq[side] = uint8(from)
+	} else if movedPt == PtChariot || movedPt == PtHorse || movedPt == PtCannon {
+		pos.MajorBB[side][to>>6] &^= uint64(1) << (to & 63)
+		pos.MajorBB[side][from>>6] |= uint64(1) << (from & 63)
 	}
 	pos.ColorBB[side][to>>6] &^= uint64(1) << (to & 63)
 	pos.ColorBB[side][from>>6] |= uint64(1) << (from & 63)
+	pos.PieceBB[p][to>>6] &^= uint64(1) << (to & 63)
+	pos.PieceBB[p][from>>6] |= uint64(1) << (from & 63)
 	pos.Board[from] = p
 	pos.Board[to] = capP
 	pos.RankOcc[fr] |= uint16(1) << fc
@@ -832,9 +849,11 @@ func (pos *Position) UnmakeMove(m Move) {
 
 	if capP != EmptyPiece {
 		pos.ColorBB[opp][to>>6] |= uint64(1) << (to & 63)
+		pos.PieceBB[capP][to>>6] |= uint64(1) << (to & 63)
 		capPt := PieceTypeOf(capP)
 		if capPt == PtChariot || capPt == PtHorse || capPt == PtCannon {
 			pos.MajorCount[opp]++
+			pos.MajorBB[opp][to>>6] |= uint64(1) << (to & 63)
 		}
 	} else {
 		pos.RankOcc[tr] &^= uint16(1) << tc

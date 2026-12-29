@@ -14,6 +14,8 @@ func (pos *Position) copyBoardStateTo(dst *Position) {
 	dst.FileOcc = pos.FileOcc
 	dst.KingSq = pos.KingSq
 	dst.MajorCount = pos.MajorCount
+	dst.MajorBB = pos.MajorBB
+	dst.PieceBB = pos.PieceBB
 	dst.Side = pos.Side
 	dst.Halfmove = pos.Halfmove
 	dst.Fullmove = pos.Fullmove

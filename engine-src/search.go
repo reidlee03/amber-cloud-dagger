@@ -71,6 +71,7 @@ type Worker struct {
 	pos        Position
 	repPos     Position
 	acc        [MaxPly + 4]Accumulator
+	finny      FinnyTable
 	accDirty   [MaxPly + 4]bool
 	accMove    [MaxPly + 4]dirtyAccMove
 	moveBuf    [MaxPly + 4][MaxMoves]Move
@@ -90,6 +91,7 @@ type Worker struct {
 	pubNodes   atomic.Uint64
 	_          [64]byte
 	selDepth   int
+	y5Sink     int
 	aborted    bool
 
 	rootMoves    []Move
@@ -247,7 +249,7 @@ func (w *Worker) ensureAcc(ply int) {
 		km = 3
 	}
 	if km == 3 {
-		RefreshAccumulator(&w.pos, &w.acc[ply])
+		RefreshAccumulatorFinny(&w.pos, &w.acc[ply], &w.finny)
 		w.accDirty[ply] = false
 		return
 	}
@@ -266,7 +268,7 @@ func (w *Worker) ensureAcc(ply int) {
 	// Only one perspective's king changed: refresh that perspective at ply and incrementally update the other in-place!
 	for persp := 0; persp < 2; persp++ {
 		if (km & (1 << persp)) != 0 {
-			RefreshPerspective(&w.pos, &w.acc[ply], persp)
+			RefreshPerspectiveFinny(&w.pos, &w.acc[ply], persp, &w.finny)
 		} else {
 			for j := k + 1; j <= ply; j++ {
 				dm := w.accMove[j]
@@ -485,7 +487,7 @@ func (se *SearchEngine) searchPrepared(rootPos *Position, lim SearchLimits) Sear
 		w.pos = *rootPos
 		RefreshAccumulator(&w.pos, &w.acc[0])
 		w.accDirty[0] = false
-		w.evalStack[0] = calibrateSearchEval(EvaluateNNUEBucket(&w.acc[0], w.pos.Side, w.pos.OutputBucket())) + w.evalCorrection(0)
+		w.evalStack[0] = calibrateSearchEval(w.searchEval(0)) + w.evalCorrection(0)
 		if w.pos.HistoryCheck[w.pos.GamePly] {
 			w.evalStack[0] = ScoreNone
 		}

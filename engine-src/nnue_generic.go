@@ -11,6 +11,11 @@ func nnueForwardAVX2(accSTM, accNSTM, wSTM, wNSTM, qa *int16) int32      { retur
 func nnueAccAdd512AVX2(dst, addW *int16)                               {}
 func nnueAccAddSub512AVX2(dst, src, addW, subW *int16)                   {}
 func nnueAccAddSub2512AVX2(dst, src, addW, subW1, subW2 *int16)          {}
+func nnueAccApplyDiff512AVX2(dst, w1Base *int16, addIdx *uint16, nAdd int, subIdx *uint16, nSub int) {
+}
+func yjn5ThrForward64AVX2(wBase, bThr, wOut *int16, idxs *uint16, n int, qaVec *int16) int32 {
+	return 0
+}
 func nnueForward512AVX2(accSTM, accNSTM, wSTM, wNSTM, qa *int16) int32              { return 0 }
 func nnueAccAdd1024AVX2(dst, addW *int16)                                            {}
 func nnueAccAddSub1024AVX2(dst, src, addW, subW *int16)                              {}

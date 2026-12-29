@@ -18,21 +18,25 @@ on:
       relabel_nodes:
         description: "Pikafish relabel nodes per position"
         required: false
-        default: "40000"
+        default: "60000"
       max_relabel_minutes:
         description: "Phase B time budget in minutes (stops cleanly and saves partial shard)"
         required: false
-        default: "210"
+        default: "225"
       seed:
         description: "Random seed for this run"
         required: false
-        default: "20261229"
+        default: "20261230"
       run_tag:
         description: "Unique artifact tag for this run"
         required: false
-        default: "v540_r7"
+        default: "v600_r8_60k"
       amber_nnue_url:
-        description: "Direct download URL for yijing-tianshu.nnue (optional, defaults to repo release v5.4.0)"
+        description: "Direct download URL for yijing-tianshu.nnue (optional, defaults to repo release v6.0.0)"
+        required: false
+        default: ""
+      amber_yjt1_url:
+        description: "Direct download URL for yijing-tianshu.yjt1 (optional, defaults to repo release v6.0.0)"
         required: false
         default: ""
 
@@ -86,6 +90,9 @@ jobs:
           if [ ! -f embedded_nnue.gz ]; then
             : > embedded_nnue.gz
           fi
+          if [ ! -f embedded_yjt1.gz ]; then
+            : > embedded_yjt1.gz
+          fi
           if [ ! -f embedded_pro_nnue.gz ]; then
             : > embedded_pro_nnue.gz
           fi
@@ -93,20 +100,33 @@ jobs:
           chmod +x "$RUNNER_TEMP/yijing-engine"
           ls -lh "$RUNNER_TEMP/yijing-engine"
 
-      - name: Download Amber NNUE weights
+      - name: Download Amber v6.0.0 NNUE + YJT1 weights
         if: steps.check.outputs.skip != 'true'
         env:
           CUSTOM_URL: ${{ inputs.amber_nnue_url }}
+          CUSTOM_YJT_URL: ${{ inputs.amber_yjt1_url }}
           REPO: ${{ github.repository }}
         run: |
           if [ -n "$CUSTOM_URL" ]; then
             URL="$CUSTOM_URL"
           else
-            URL="https://github.com/${REPO}/releases/download/v5.4.0/yijing-tianshu.nnue"
+            URL="https://github.com/${REPO}/releases/download/v6.0.0/yijing-tianshu.nnue"
+          fi
+          if [ -n "$CUSTOM_YJT_URL" ]; then
+            YJT_URL="$CUSTOM_YJT_URL"
+          else
+            YJT_URL="https://github.com/${REPO}/releases/download/v6.0.0/yijing-tianshu.yjt1"
           fi
           echo "Downloading Amber NNUE from: $URL"
           curl -fSL "$URL" -o "$RUNNER_TEMP/yijing-tianshu.nnue"
-          ls -lh "$RUNNER_TEMP/yijing-tianshu.nnue"
+          echo "Downloading Amber YJT1 from: $YJT_URL"
+          curl -fSL "$YJT_URL" -o "$RUNNER_TEMP/yijing-tianshu.yjt1"
+          ls -lh "$RUNNER_TEMP/yijing-tianshu.nnue" "$RUNNER_TEMP/yijing-tianshu.yjt1"
+          # Verify engine auto-loads both NNUE and YJT1 threat tower
+          UCI_OUT=$(printf "uci\nquit\n" | "$RUNNER_TEMP/yijing-engine")
+          echo "$UCI_OUT" | grep "info string"
+          echo "$UCI_OUT" | grep -q "YJT1=" || { echo "ERROR: YJT1 threat tower not loaded!"; exit 1; }
+          echo "$UCI_OUT" | grep -q "yijing-tianshu.yjt1" || { echo "ERROR: unexpected YJT1 source!"; exit 1; }
 
       - name: Download & extract Pikafish 2026-09-06
         if: steps.check.outputs.skip != 'true'
@@ -176,7 +196,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: dagger-${{ inputs.run_tag || 'v540_r7' }}-shard-${{ matrix.shard }}
+          name: dagger-${{ inputs.run_tag || 'v600_r8_60k' }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/dagger_out/
           retention-days: 7
 
@@ -202,7 +222,7 @@ jobs:
       - name: Download all shard artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: dagger-${{ inputs.run_tag || 'v540_r7' }}-shard-*
+          pattern: dagger-${{ inputs.run_tag || 'v600_r8_60k' }}-shard-*
           path: shards_in
           merge-multiple: false
 
@@ -216,11 +236,11 @@ jobs:
             --input-dir shards_in \
             --out-dir dagger_final \
             --blacklist "$BLACKLIST" \
-            --out-name "hard_positions_${{ inputs.run_tag || 'v540_r7' }}.parquet"
+            --out-name "hard_positions_${{ inputs.run_tag || 'v600_r8_60k' }}.parquet"
 
       - name: Upload final merged dataset & diagnosis
         uses: actions/upload-artifact@v4
         with:
-          name: amber-${{ inputs.run_tag || 'v540_r7' }}-cloud-dagger-final
+          name: amber-${{ inputs.run_tag || 'v600_r8_60k' }}-cloud-dagger-final
           path: dagger_final/
           retention-days: 30

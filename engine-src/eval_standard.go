@@ -12,7 +12,7 @@ package main
 var (
 	evalCalScaleNum = 11
 	evalCalScaleDen = 10
-	evalCalTempo    = 50
+	evalCalTempo    = defaultEvalCalTempo
 )
 
 func calibrateSearchEval(raw int) int {
@@ -23,5 +23,15 @@ func calibrateSearchEval(raw int) int {
 // using the material-phase output bucket of the current board.
 func (w *Worker) searchEval(ply int) int {
 	w.ensureAcc(ply)
-	return EvaluateNNUEBucket(&w.acc[ply], w.pos.Side, w.pos.OutputBucket())
+	ob := w.pos.OutputBucket()
+	ev := EvaluateNNUEBucket(&w.acc[ply], w.pos.Side, ob)
+	if GlobalThr64.Enabled {
+		thrCP := EvaluateThr64(&w.pos, w.acc[ply].Mirror[w.pos.Side], ob)
+		if GlobalThr64.BenchSink {
+			w.y5Sink ^= thrCP
+			return ev
+		}
+		return ev + thrCP
+	}
+	return ev
 }

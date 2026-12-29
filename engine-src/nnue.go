@@ -13,10 +13,11 @@ import (
 
 const (
 	NNUEBuckets       = 6
-	NNUEBaseFeatures  = 14 * 90                               // 1260
-	NNUEFeatures      = NNUEBuckets * NNUEBaseFeatures        // 7560
-	NNUEHidden        = 256                                   // legacy YJN1 width
-	NNUEMaxHidden     = 1024                                  // YJN2 width (256/512/1024 supported; YJN3 stays at 512)
+	NNUEBaseFeatures   = 14 * 90                               // 1260
+	NNUEFeatures       = NNUEBuckets * NNUEBaseFeatures        // 7560
+	NNUEThreatFeatures = 1792                                  // YJN5 sparse threat features (1620 + 172)
+	NNUEHidden         = 256                                   // legacy YJN1 width
+	NNUEMaxHidden     = networkWidth                          // compile-time width: 512 (!pro) or 1024 (pro)
 	NNUEYJN3Hidden    = 512                                   // fixed width of the experimental YJN3 MLP
 	NNUEMaxOutBuckets = 8                                     // YJN2 / YJN3 material-phase output buckets
 	NNUEYJN3L1Out     = 16                                    // YJN3 MLP L1 width (DualAct -> 32 inputs to L2)
@@ -61,6 +62,19 @@ type NNUENetwork struct {
 	Ones16Vec [16]int16
 	Loaded    bool
 	Source    string
+	Gen       uint64
+}
+
+type FinnyEntry struct {
+	val   [NNUEMaxHidden]int16
+	psqt  [NNUEMaxOutBuckets]int32
+	board [90]uint8
+	valid bool
+}
+
+type FinnyTable struct {
+	gen     uint64
+	entries [2][NNUEBuckets][2]FinnyEntry
 }
 
 type Accumulator struct {
@@ -196,6 +210,7 @@ func initFallbackNNUE(net *NNUENetwork) {
 		}
 	}
 	net.Source = "classical-psqt-fallback"
+	net.Gen++
 }
 
 // OutputBucket maps total piece count (2..32) to a material-phase bucket [0..OutBuckets-1].
@@ -263,6 +278,7 @@ func LoadNNUEFromReader(r io.Reader, source string) error {
 		GlobalNNUE.OutBuckets = 1
 		GlobalNNUE.Loaded = true
 		GlobalNNUE.Source = source
+		GlobalNNUE.Gen++
 		return nil
 
 	case "YJN2":
@@ -271,7 +287,7 @@ func LoadNNUEFromReader(r io.Reader, source string) error {
 			return err
 		}
 		version, feats, hidden, outB := int(header[0]), int(header[1]), int(header[2]), int(header[3])
-		if version != 2 || feats != NNUEFeatures || (hidden != 256 && hidden != 512 && hidden != 1024) || outB < 1 || outB > NNUEMaxOutBuckets {
+		if version != 2 || feats != NNUEFeatures || (hidden != 256 && hidden != 512 && hidden != 1024) || hidden > NNUEMaxHidden || outB < 1 || outB > NNUEMaxOutBuckets {
 			return fmt.Errorf("incompatible YJN2 header v=%d f=%d h=%d ob=%d", version, feats, hidden, outB)
 		}
 		payloadBytes := feats*hidden*2 + hidden*2 + feats*outB*2 + outB*hidden*2*2 + outB*4
@@ -317,6 +333,7 @@ func LoadNNUEFromReader(r io.Reader, source string) error {
 		GlobalNNUE.OutBuckets = outB
 		GlobalNNUE.Loaded = true
 		GlobalNNUE.Source = source
+		GlobalNNUE.Gen++
 		return nil
 
 	case "YJN3":
@@ -396,6 +413,7 @@ func LoadNNUEFromReader(r io.Reader, source string) error {
 		GlobalNNUE.OutBuckets = outB
 		GlobalNNUE.Loaded = true
 		GlobalNNUE.Source = source
+		GlobalNNUE.Gen++
 		return nil
 
 	default:
@@ -458,6 +476,44 @@ func RefreshPerspective(pos *Position, acc *Accumulator, persp int) {
 	table := &NNUEFeatIdxTable[persp][ko.Bucket][ko.Mirror]
 	dst := &acc.Val[persp][0]
 
+	if nnueUseAVX2 && NNUEMaxHidden == 512 && hidden == 512 {
+		var addList [32]uint16
+		nAdd := 0
+		for word := 0; word < 2; word++ {
+			baseSq := word << 6
+			for occ := pos.ColorBB[0][word] | pos.ColorBB[1][word]; occ != 0; occ &= occ - 1 {
+				sq := baseSq + bits.TrailingZeros64(occ)
+				p := pos.Board[sq]
+				fIdx := table[p][sq]
+				addList[nAdd] = fIdx
+				nAdd++
+				if outB == 1 {
+					psqtSum[0] += int32(GlobalNNUE.PSQT[fIdx][0])
+				} else if outB == 8 {
+					pf := &GlobalNNUE.PSQT[fIdx]
+					psqtSum[0] += int32(pf[0])
+					psqtSum[1] += int32(pf[1])
+					psqtSum[2] += int32(pf[2])
+					psqtSum[3] += int32(pf[3])
+					psqtSum[4] += int32(pf[4])
+					psqtSum[5] += int32(pf[5])
+					psqtSum[6] += int32(pf[6])
+					psqtSum[7] += int32(pf[7])
+				} else {
+					pf := &GlobalNNUE.PSQT[fIdx]
+					for ob := 0; ob < outB; ob++ {
+						psqtSum[ob] += int32(pf[ob])
+					}
+				}
+			}
+		}
+		if nAdd > 0 {
+			nnueAccApplyDiff512AVX2(dst, &GlobalNNUE.W1[0][0], &addList[0], nAdd, nil, 0)
+		}
+		acc.PSQT[persp] = psqtSum
+		return
+	}
+
 	for word := 0; word < 2; word++ {
 		baseSq := word << 6
 		for occ := pos.ColorBB[0][word] | pos.ColorBB[1][word]; occ != 0; occ &= occ - 1 {
@@ -499,6 +555,119 @@ func RefreshPerspective(pos *Position, acc *Accumulator, persp int) {
 		}
 	}
 	acc.PSQT[persp] = psqtSum
+}
+
+// RefreshPerspectiveFinny refreshes one perspective using the per-worker Finny king-bucket cache.
+func RefreshPerspectiveFinny(pos *Position, acc *Accumulator, persp int, ft *FinnyTable) {
+	if ft.gen != GlobalNNUE.Gen {
+		*ft = FinnyTable{gen: GlobalNNUE.Gen}
+	}
+	ko := KingOrientTable[persp][pos.KingSq[persp]]
+	entry := &ft.entries[persp][ko.Bucket][ko.Mirror]
+	if !entry.valid {
+		RefreshPerspective(pos, acc, persp)
+		entry.val = acc.Val[persp]
+		entry.psqt = acc.PSQT[persp]
+		entry.board = pos.Board
+		entry.valid = true
+		return
+	}
+
+	hidden := GlobalNNUE.Hidden
+	outB := GlobalNNUE.OutBuckets
+	table := &NNUEFeatIdxTable[persp][ko.Bucket][ko.Mirror]
+	var addList [90]uint16
+	var subList [90]uint16
+	nAdd, nSub := 0, 0
+	psqtSum := entry.psqt
+
+	for sq := 0; sq < 90; sq++ {
+		oldP := entry.board[sq]
+		newP := pos.Board[sq]
+		if oldP == newP {
+			continue
+		}
+		if oldP != EmptyPiece {
+			fIdx := table[oldP][sq]
+			subList[nSub] = fIdx
+			nSub++
+			if outB == 8 {
+				pf := &GlobalNNUE.PSQT[fIdx]
+				psqtSum[0] -= int32(pf[0])
+				psqtSum[1] -= int32(pf[1])
+				psqtSum[2] -= int32(pf[2])
+				psqtSum[3] -= int32(pf[3])
+				psqtSum[4] -= int32(pf[4])
+				psqtSum[5] -= int32(pf[5])
+				psqtSum[6] -= int32(pf[6])
+				psqtSum[7] -= int32(pf[7])
+			} else {
+				pf := &GlobalNNUE.PSQT[fIdx]
+				for ob := 0; ob < outB; ob++ {
+					psqtSum[ob] -= int32(pf[ob])
+				}
+			}
+		}
+		if newP != EmptyPiece {
+			fIdx := table[newP][sq]
+			addList[nAdd] = fIdx
+			nAdd++
+			if outB == 8 {
+				pf := &GlobalNNUE.PSQT[fIdx]
+				psqtSum[0] += int32(pf[0])
+				psqtSum[1] += int32(pf[1])
+				psqtSum[2] += int32(pf[2])
+				psqtSum[3] += int32(pf[3])
+				psqtSum[4] += int32(pf[4])
+				psqtSum[5] += int32(pf[5])
+				psqtSum[6] += int32(pf[6])
+				psqtSum[7] += int32(pf[7])
+			} else {
+				pf := &GlobalNNUE.PSQT[fIdx]
+				for ob := 0; ob < outB; ob++ {
+					psqtSum[ob] += int32(pf[ob])
+				}
+			}
+		}
+		entry.board[sq] = newP
+	}
+
+	if nAdd > 0 || nSub > 0 {
+		if nnueUseAVX2 && NNUEMaxHidden == 512 && hidden == 512 {
+			var addPtr, subPtr *uint16
+			if nAdd > 0 {
+				addPtr = &addList[0]
+			}
+			if nSub > 0 {
+				subPtr = &subList[0]
+			}
+			nnueAccApplyDiff512AVX2(&entry.val[0], &GlobalNNUE.W1[0][0], addPtr, nAdd, subPtr, nSub)
+		} else {
+			for i := 0; i < nAdd; i++ {
+				w := &GlobalNNUE.W1[addList[i]]
+				for h := 0; h < hidden; h++ {
+					entry.val[h] += w[h]
+				}
+			}
+			for i := 0; i < nSub; i++ {
+				w := &GlobalNNUE.W1[subList[i]]
+				for h := 0; h < hidden; h++ {
+					entry.val[h] -= w[h]
+				}
+			}
+		}
+		entry.psqt = psqtSum
+	}
+
+	acc.Bucket[persp] = ko.Bucket
+	acc.Mirror[persp] = ko.Mirror
+	acc.Val[persp] = entry.val
+	acc.PSQT[persp] = entry.psqt
+}
+
+func RefreshAccumulatorFinny(pos *Position, acc *Accumulator, ft *FinnyTable) {
+	RefreshPerspectiveFinny(pos, acc, ColorRed, ft)
+	RefreshPerspectiveFinny(pos, acc, ColorBlack, ft)
 }
 
 func RefreshAccumulator(pos *Position, acc *Accumulator) {

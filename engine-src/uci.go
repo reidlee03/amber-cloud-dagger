@@ -98,10 +98,15 @@ func (s *UCIServer) handleCommand(line string) bool {
 		s.println("option name MultiPV type spin default 1 min 1 max 10")
 		s.println("option name OwnBook type check default true")
 		s.println("option name EvalFile type string default " + defaultNetwork)
+		s.println("option name ThrFile type string default " + defaultThrNetwork)
 		s.println("option name EvalCalNum type spin default 11 min 1 max 500")
 		s.println("option name EvalCalDen type spin default 10 min 1 max 500")
-		s.println("option name EvalCalTempo type spin default 50 min -500 max 500")
-		s.println(fmt.Sprintf("info string %s AVX2=%v NNUE=%s CPUs=%d", EngineName, nnueUseAVX2, GlobalNNUE.Source, runtime.NumCPU()))
+		s.println(fmt.Sprintf("option name EvalCalTempo type spin default %d min -500 max 500", defaultEvalCalTempo))
+		thrSrc := "none"
+		if GlobalThr64.Enabled {
+			thrSrc = GlobalThr64.Source
+		}
+		s.println(fmt.Sprintf("info string %s AVX2=%v NNUE=%s YJT1=%s CPUs=%d", EngineName, nnueUseAVX2, GlobalNNUE.Source, thrSrc, runtime.NumCPU()))
 		s.println("uciok")
 
 	case "isready":
@@ -143,12 +148,45 @@ func (s *UCIServer) handleCommand(line string) bool {
 		}
 		RunBenchmark(s.out, depth, threads, 128)
 
+	case "thrdump":
+		s.stopAndWait()
+		var mirror [2]uint8
+		mirror[0] = KingOrientTable[0][s.pos.KingSq[0]].Mirror
+		mirror[1] = KingOrientTable[1][s.pos.KingSq[1]].Mirror
+		var thrIdx [2][MaxThrActive]uint16
+		var thrCnt [2]int
+		ExtractThreats(&s.pos, mirror, &thrIdx, &thrCnt)
+		s.println(fmt.Sprintf("info string thr0 %s | thr1 %s | m=%d,%d",
+			formatThrList(&thrIdx[0], thrCnt[0]), formatThrList(&thrIdx[1], thrCnt[1]), mirror[0], mirror[1]))
+
+	case "t64bench":
+		initDummyT64Bench()
+		s.println("info string t64 bench sink enabled")
+
+	case "t64eval":
+		s.stopAndWait()
+		var acc Accumulator
+		RefreshAccumulator(&s.pos, &acc)
+		ob := s.pos.OutputBucket()
+		raw := EvaluateNNUEBucket(&acc, s.pos.Side, ob)
+		thr := 0
+		if GlobalThr64.Enabled {
+			thr = EvaluateThr64(&s.pos, acc.Mirror[s.pos.Side], ob)
+		}
+		s.println(fmt.Sprintf("info string t64eval raw=%d thr=%d total=%d ob=%d", raw, thr, raw+thr, ob))
+
 	case "d", "eval":
 		s.stopAndWait()
 		var acc Accumulator
 		RefreshAccumulator(&s.pos, &acc)
-		ev := EvaluateNNUEBucket(&acc, s.pos.Side, s.pos.OutputBucket())
-		s.println(fmt.Sprintf("info string static eval %d cp (side=%d nnue=%s)", ev, s.pos.Side, GlobalNNUE.Source))
+		ob := s.pos.OutputBucket()
+		raw := EvaluateNNUEBucket(&acc, s.pos.Side, ob)
+		if GlobalThr64.Enabled {
+			thr := EvaluateThr64(&s.pos, acc.Mirror[s.pos.Side], ob)
+			s.println(fmt.Sprintf("info string static eval %d cp (raw=%d thr=%d side=%d nnue=%s yjt1=%s)", raw+thr, raw, thr, s.pos.Side, GlobalNNUE.Source, GlobalThr64.Source))
+		} else {
+			s.println(fmt.Sprintf("info string static eval %d cp (side=%d nnue=%s)", raw, s.pos.Side, GlobalNNUE.Source))
+		}
 
 	case "perft":
 		s.stopAndWait()
@@ -229,6 +267,20 @@ func (s *UCIServer) handleSetOption(tokens []string) {
 			} else {
 				s.println(fmt.Sprintf("info string NNUE unchanged: %v", err))
 			}
+		}
+	case "thrfile":
+		low := strings.ToLower(strings.TrimSpace(optVal))
+		if low == "" || low == "none" || low == "off" {
+			GlobalThr64.Enabled = false
+			GlobalThr64.BenchSink = false
+			GlobalThr64.Source = ""
+			s.engine.ClearState()
+			s.println("info string YJT1 disabled")
+		} else if err := LoadYJT1File(optVal); err == nil {
+			s.engine.ClearState()
+			s.println(fmt.Sprintf("info string YJT1 loaded from %s", optVal))
+		} else {
+			s.println(fmt.Sprintf("info string YJT1 unchanged: %v", err))
 		}
 	case "evalcalnum":
 		if v, err := strconv.Atoi(optVal); err == nil && v > 0 {
@@ -402,6 +454,7 @@ func RunBenchmark(out io.Writer, depth int, threads int, hashMB int) (totalNodes
 
 func RunMain() {
 	LoadEmbeddedOrDefaultNNUE(defaultNetwork)
+	LoadEmbeddedOrDefaultYJT1(defaultThrNetwork)
 
 	if len(os.Args) > 1 && os.Args[1] == "bench" {
 		depth := 10

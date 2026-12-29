@@ -26,6 +26,12 @@ func nnueAccAddSub512AVX2(dst, src, addW, subW *int16)
 func nnueAccAddSub2512AVX2(dst, src, addW, subW1, subW2 *int16)
 
 //go:noescape
+func nnueAccApplyDiff512AVX2(dst, w1Base *int16, addIdx *uint16, nAdd int, subIdx *uint16, nSub int)
+
+//go:noescape
+func yjn5ThrForward64AVX2(wBase, bThr, wOut *int16, idxs *uint16, n int, qaVec *int16) int32
+
+//go:noescape
 func nnueForward512AVX2(accSTM, accNSTM, wSTM, wNSTM *int16, qaVec *int16) int32
 
 // 1024-wide YJN2 uses two 512-wide AVX2 passes over the same 16-entry QA vector.
