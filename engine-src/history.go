@@ -7,7 +7,7 @@ const (
 	ptToSize     = 348 // 0 = empty/null, 1..346 = all legal (pt,sq) per color, 347 = synthetic fallback
 	corrHistSize = 16384
 	corrHistMask = corrHistSize - 1
-	corrScale    = 256
+	corrScale    = 64
 	corrMax      = 320 * corrScale
 	lowPlyMax    = 4
 )
@@ -43,35 +43,33 @@ func init() {
 				denseMoveIdx[ps][sq] = ptToSize - 1
 			}
 		}
-		// 3. Elephant: 7 legal squares
-		pe := MakePiece(color, PtElephant)
-		for sq := 0; sq < 90; sq++ {
-			if ElephantMoveCount[color][sq] > 0 {
-				denseMoveIdx[pe][sq] = next
-				next++
-			} else {
-				denseMoveIdx[pe][sq] = ptToSize - 1
+		// Enumerate reachable destinations from the standard setup. Step tables
+		// depend on init order and include squares unreachable by advisors/elephants.
+		for _, pt := range [...]int{PtElephant, PtAdvisor, PtKing} {
+			p := MakePiece(color, pt)
+			for sq := 0; sq < 90; sq++ {
+				denseMoveIdx[p][sq] = ptToSize - 1
 			}
 		}
-		// 4. Advisor: 5 legal squares
-		pa := MakePiece(color, PtAdvisor)
-		for sq := 0; sq < 90; sq++ {
-			if AdvisorMoveCount[color][sq] > 0 {
-				denseMoveIdx[pa][sq] = next
+		// Rows are measured from this side's home rank.
+		add := func(pt, row int, files ...int) {
+			if color == ColorRed {
+				row = 9 - row
+			}
+			p := MakePiece(color, pt)
+			for _, file := range files {
+				denseMoveIdx[p][row*9+file] = next
 				next++
-			} else {
-				denseMoveIdx[pa][sq] = ptToSize - 1
 			}
 		}
-		// 5. King: 9 legal palace squares
-		pk := MakePiece(color, PtKing)
-		for sq := 0; sq < 90; sq++ {
-			if KingMoveCount[color][sq] > 0 {
-				denseMoveIdx[pk][sq] = next
-				next++
-			} else {
-				denseMoveIdx[pk][sq] = ptToSize - 1
-			}
+		add(PtElephant, 0, 2, 6)
+		add(PtElephant, 2, 0, 4, 8)
+		add(PtElephant, 4, 2, 6)
+		add(PtAdvisor, 0, 3, 5)
+		add(PtAdvisor, 1, 4)
+		add(PtAdvisor, 2, 3, 5)
+		for row := 0; row < 3; row++ {
+			add(PtKing, row, 3, 4, 5)
 		}
 	}
 }
