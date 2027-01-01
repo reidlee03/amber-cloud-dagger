@@ -743,14 +743,37 @@ func (pos *Position) MakeMove(m Move) bool {
 	// Place p on 'to'
 	pos.Board[to] = p
 	pos.ColorBB[side][to>>6] |= uint64(1) << (to & 63)
-	if PieceTypeOf(p) == PtKing {
+	movedPt := PieceTypeOf(p)
+	if movedPt == PtKing {
 		pos.KingSq[side] = uint8(to)
 	}
 
-	// Legality check: did this move leave our own King under attack?
-	if pos.IsSquareAttackedBy(int(pos.KingSq[side]), opp) {
+	// Legality check: when not already in check and not moving the King, a move can only
+	// expose our King if it leaves/enters our King's rank/file (rook/cannon/flying-king)
+	// or leaves a diagonally adjacent horse-leg square (|fr-okr|==1 && |fc-okc|==1).
+	ownKing := int(pos.KingSq[side])
+	needSelfCheck := pos.HistoryCheck[gp] || movedPt == PtKing
+	if !needSelfCheck {
+		okr, okc := int(SqRow[ownKing]), int(SqCol[ownKing])
+		if fr == okr || fc == okc || tr == okr || tc == okc {
+			needSelfCheck = true
+		} else {
+			dr := fr - okr
+			if dr < 0 {
+				dr = -dr
+			}
+			dc := fc - okc
+			if dc < 0 {
+				dc = -dc
+			}
+			if dr == 1 && dc == 1 {
+				needSelfCheck = true
+			}
+		}
+	}
+	if needSelfCheck && pos.IsSquareAttackedBy(ownKing, opp) {
 		// Fast inline revert
-		if PieceTypeOf(p) == PtKing {
+		if movedPt == PtKing {
 			pos.KingSq[side] = uint8(from)
 		}
 		pos.ColorBB[side][to>>6] &^= uint64(1) << (to & 63)
@@ -776,7 +799,6 @@ func (pos *Position) MakeMove(m Move) bool {
 	pos.Hash = h
 	pos.PieceBB[p][from>>6] &^= uint64(1) << (from & 63)
 	pos.PieceBB[p][to>>6] |= uint64(1) << (to & 63)
-	movedPt := PieceTypeOf(p)
 	if movedPt == PtChariot || movedPt == PtHorse || movedPt == PtCannon {
 		pos.MajorBB[side][from>>6] &^= uint64(1) << (from & 63)
 		pos.MajorBB[side][to>>6] |= uint64(1) << (to & 63)
@@ -804,7 +826,42 @@ func (pos *Position) MakeMove(m Move) bool {
 	}
 	pos.GamePly = gp + 1
 	pos.HistoryHash[gp+1] = h
-	pos.HistoryCheck[gp+1] = pos.IsSquareAttackedBy(int(pos.KingSq[opp]), side)
+	oppKing := int(pos.KingSq[opp])
+	kr, kc := int(SqRow[oppKing]), int(SqCol[oppKing])
+	mayGiveCheck := fr == kr || fc == kc || tr == kr || tc == kc
+	if !mayGiveCheck {
+		if movedPt == PtHorse {
+			dr := tr - kr
+			if dr < 0 {
+				dr = -dr
+			}
+			dc := tc - kc
+			if dc < 0 {
+				dc = -dc
+			}
+			if dr+dc == 3 {
+				mayGiveCheck = true
+			}
+		}
+		if !mayGiveCheck {
+			fdr := fr - kr
+			if fdr < 0 {
+				fdr = -fdr
+			}
+			fdc := fc - kc
+			if fdc < 0 {
+				fdc = -fdc
+			}
+			if fdr == 1 && fdc == 1 {
+				mayGiveCheck = true
+			}
+		}
+	}
+	if mayGiveCheck {
+		pos.HistoryCheck[gp+1] = pos.IsSquareAttackedBy(oppKing, side)
+	} else {
+		pos.HistoryCheck[gp+1] = false
+	}
 	return true
 }
 
