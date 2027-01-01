@@ -120,6 +120,7 @@ func LoadEmbeddedOrDefaultYJT1(thrFile string) {
 		candidates = append(candidates,
 			defaultThrNetwork,
 			filepath.Join("..", "engine", defaultThrNetwork),
+			filepath.Join("..", "engine", "pro", defaultThrNetwork),
 		)
 	}
 	for _, p := range candidates {
