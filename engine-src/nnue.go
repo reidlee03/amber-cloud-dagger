@@ -287,7 +287,7 @@ func LoadNNUEFromReader(r io.Reader, source string) error {
 			return err
 		}
 		version, feats, hidden, outB := int(header[0]), int(header[1]), int(header[2]), int(header[3])
-		if version != 2 || feats != NNUEFeatures || (hidden != 256 && hidden != 512 && hidden != 1024) || hidden > NNUEMaxHidden || outB < 1 || outB > NNUEMaxOutBuckets {
+		if version != 2 || feats != NNUEFeatures || (hidden != 256 && hidden != 512 && hidden != 768 && hidden != 1024) || hidden > NNUEMaxHidden || outB < 1 || outB > NNUEMaxOutBuckets {
 			return fmt.Errorf("incompatible YJN2 header v=%d f=%d h=%d ob=%d", version, feats, hidden, outB)
 		}
 		payloadBytes := feats*hidden*2 + hidden*2 + feats*outB*2 + outB*hidden*2*2 + outB*4
@@ -476,7 +476,7 @@ func RefreshPerspective(pos *Position, acc *Accumulator, persp int) {
 	table := &NNUEFeatIdxTable[persp][ko.Bucket][ko.Mirror]
 	dst := &acc.Val[persp][0]
 
-	if nnueUseAVX2 && NNUEMaxHidden == 512 && hidden == 512 {
+	if nnueUseAVX2 && ((NNUEMaxHidden == 512 && hidden == 512) || (NNUEMaxHidden == 768 && hidden == 768)) {
 		var addList [32]uint16
 		nAdd := 0
 		for word := 0; word < 2; word++ {
@@ -508,7 +508,11 @@ func RefreshPerspective(pos *Position, acc *Accumulator, persp int) {
 			}
 		}
 		if nAdd > 0 {
-			nnueAccApplyDiff512AVX2(dst, &GlobalNNUE.W1[0][0], &addList[0], nAdd, nil, 0)
+			if NNUEMaxHidden == 768 {
+				nnueAccApplyDiff768AVX2(dst, &GlobalNNUE.W1[0][0], &addList[0], nAdd, nil, 0)
+			} else {
+				nnueAccApplyDiff512AVX2(dst, &GlobalNNUE.W1[0][0], &addList[0], nAdd, nil, 0)
+			}
 		}
 		acc.PSQT[persp] = psqtSum
 		return
@@ -541,6 +545,8 @@ func RefreshPerspective(pos *Position, acc *Accumulator, persp int) {
 			if nnueUseAVX2 {
 				if hidden == 1024 {
 					nnueAccAdd1024AVX2(dst, &GlobalNNUE.W1[fIdx][0])
+				} else if hidden == 768 {
+					nnueAccAdd768AVX2(dst, &GlobalNNUE.W1[fIdx][0])
 				} else if hidden == 512 {
 					nnueAccAdd512AVX2(dst, &GlobalNNUE.W1[fIdx][0])
 				} else {
@@ -633,7 +639,7 @@ func RefreshPerspectiveFinny(pos *Position, acc *Accumulator, persp int, ft *Fin
 	}
 
 	if nAdd > 0 || nSub > 0 {
-		if nnueUseAVX2 && NNUEMaxHidden == 512 && hidden == 512 {
+		if nnueUseAVX2 && ((NNUEMaxHidden == 512 && hidden == 512) || (NNUEMaxHidden == 768 && hidden == 768)) {
 			var addPtr, subPtr *uint16
 			if nAdd > 0 {
 				addPtr = &addList[0]
@@ -641,7 +647,11 @@ func RefreshPerspectiveFinny(pos *Position, acc *Accumulator, persp int, ft *Fin
 			if nSub > 0 {
 				subPtr = &subList[0]
 			}
-			nnueAccApplyDiff512AVX2(&entry.val[0], &GlobalNNUE.W1[0][0], addPtr, nAdd, subPtr, nSub)
+			if NNUEMaxHidden == 768 {
+				nnueAccApplyDiff768AVX2(&entry.val[0], &GlobalNNUE.W1[0][0], addPtr, nAdd, subPtr, nSub)
+			} else {
+				nnueAccApplyDiff512AVX2(&entry.val[0], &GlobalNNUE.W1[0][0], addPtr, nAdd, subPtr, nSub)
+			}
 		} else {
 			for i := 0; i < nAdd; i++ {
 				w := &GlobalNNUE.W1[addList[i]]
@@ -714,6 +724,8 @@ func UpdateAccumulatorDeltaPersp(dst, src *Accumulator, persp int, movedPiece ui
 		if nnueUseAVX2 {
 			if hidden == 1024 {
 				nnueAccAddSub1024AVX2(&dst.Val[persp][0], &src.Val[persp][0], &GlobalNNUE.W1[addIdx][0], &GlobalNNUE.W1[subIdx][0])
+			} else if hidden == 768 {
+				nnueAccAddSub768AVX2(&dst.Val[persp][0], &src.Val[persp][0], &GlobalNNUE.W1[addIdx][0], &GlobalNNUE.W1[subIdx][0])
 			} else if hidden == 512 {
 				nnueAccAddSub512AVX2(&dst.Val[persp][0], &src.Val[persp][0], &GlobalNNUE.W1[addIdx][0], &GlobalNNUE.W1[subIdx][0])
 			} else {
@@ -755,6 +767,14 @@ func UpdateAccumulatorDeltaPersp(dst, src *Accumulator, persp int, movedPiece ui
 		if nnueUseAVX2 {
 			if hidden == 1024 {
 				nnueAccAddSub21024AVX2(
+					&dst.Val[persp][0],
+					&src.Val[persp][0],
+					&GlobalNNUE.W1[addIdx][0],
+					&GlobalNNUE.W1[subIdx][0],
+					&GlobalNNUE.W1[capIdx][0],
+				)
+			} else if hidden == 768 {
+				nnueAccAddSub2768AVX2(
 					&dst.Val[persp][0],
 					&src.Val[persp][0],
 					&GlobalNNUE.W1[addIdx][0],
@@ -984,6 +1004,14 @@ func EvaluateNNUEBucket(acc *Accumulator, stm int, outBucket int) int {
 	if nnueUseAVX2 {
 		if GlobalNNUE.Hidden == 1024 {
 			sum32 = nnueForward1024AVX2(
+				&acc.Val[stm][0],
+				&acc.Val[nstm][0],
+				&GlobalNNUE.W2STM[outBucket][0],
+				&GlobalNNUE.W2NSTM[outBucket][0],
+				&GlobalNNUE.QAVec[0],
+			)
+		} else if GlobalNNUE.Hidden == 768 {
+			sum32 = nnueForward768AVX2(
 				&acc.Val[stm][0],
 				&acc.Val[nstm][0],
 				&GlobalNNUE.W2STM[outBucket][0],
