@@ -77,6 +77,25 @@ func nnueForward1024AVX2(accSTM, accNSTM, wSTM, wNSTM *int16, qaVec *int16) int3
 		)
 }
 
+// 768-wide YJN2 dedicated single-call AVX2 assembly kernels.
+//go:noescape
+func nnueAccAddSub768AVX2(dst, src, addW, subW *int16)
+
+//go:noescape
+func nnueAccAddSub2768AVX2(dst, src, addW, subW1, subW2 *int16)
+
+//go:noescape
+func nnueAccApplyDiff768AVX2(dst, w1Base *int16, addIdx *uint16, nAdd int, subIdx *uint16, nSub int)
+
+//go:noescape
+func nnueForward768AVX2(accSTM, accNSTM, wSTM, wNSTM *int16, qaVec *int16) int32
+
+func nnueAccAdd768AVX2(dst, addW *int16) {
+	const off = 512 * 2
+	nnueAccAdd512AVX2(dst, addW)
+	nnueAccAddAVX2((*int16)(unsafe.Add(unsafe.Pointer(dst), off)), (*int16)(unsafe.Add(unsafe.Pointer(addW), off)))
+}
+
 //go:noescape
 func nnuePairwise512AVX2(accSTM, accNSTM *int16, dstU8 *uint8, maxVec *int16)
 
