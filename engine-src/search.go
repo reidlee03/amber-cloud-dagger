@@ -1517,7 +1517,6 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 		if !w.pos.MakeMove(m) {
 			continue
 		}
-		w.engine.TT.Prefetch(w.pos.Hash)
 		givesCheck := w.pos.HistoryCheck[w.pos.GamePly]
 
 		// Fallback post-MakeMove check for pruned candidates that might have given check or stalemated.
@@ -1526,6 +1525,7 @@ func (w *Worker) negamax(depth int, ply int, alpha, beta int, pvNode bool, cutNo
 			continue
 		}
 
+		w.engine.TT.Prefetch(w.pos.Hash)
 		legalSearched++
 		if w.tickNode(allowAbort) {
 			w.pos.UnmakeMove(m)
@@ -1831,7 +1831,6 @@ func (w *Worker) qsearch(ply int, alpha, beta int, qply int, allowAbort, tryChec
 		if !w.pos.MakeMove(m) {
 			continue
 		}
-		w.engine.TT.Prefetch(w.pos.Hash)
 		hasLegalMove = true
 		givesCheck := w.pos.HistoryCheck[w.pos.GamePly]
 		if !inCheck && capP == EmptyPiece && !givesCheck {
@@ -1847,6 +1846,7 @@ func (w *Worker) qsearch(ply int, alpha, beta int, qply int, allowAbort, tryChec
 			w.pos.UnmakeMove(m)
 			continue
 		}
+		w.engine.TT.Prefetch(w.pos.Hash)
 		legalSearched++
 		if w.tickNode(allowAbort) {
 			w.pos.UnmakeMove(m)
