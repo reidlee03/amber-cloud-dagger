@@ -39,6 +39,18 @@ on:
         description: "Direct download URL for yijing-tianshu.yjt1 (optional, defaults to repo release v6.0.0)"
         required: false
         default: ""
+      mode:
+        description: "Mining mode: dagger (hard-biased) or balanced (unbiased endgame-enriched selfplay)"
+        required: false
+        default: "dagger"
+      selfplay_nodes:
+        description: "Phase A self-play search nodes per move"
+        required: false
+        default: "15000"
+      build_tags:
+        description: "Optional Go build tags (e.g. 'pro' for 768-wide Amber pro)"
+        required: false
+        default: ""
 
 jobs:
   mine:
@@ -96,37 +108,53 @@ jobs:
           if [ ! -f embedded_pro_nnue.gz ]; then
             : > embedded_pro_nnue.gz
           fi
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/yijing-engine" .
+          if [ ! -f embedded_pro_yjt1.gz ]; then
+            : > embedded_pro_yjt1.gz
+          fi
+          if [ "${{ inputs.build_tags }}" = "pro" ]; then
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags pro -o "$RUNNER_TEMP/yijing-engine" .
+          else
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/yijing-engine" .
+          fi
           chmod +x "$RUNNER_TEMP/yijing-engine"
           ls -lh "$RUNNER_TEMP/yijing-engine"
 
-      - name: Download Amber v6.0.0 NNUE + YJT1 weights
+      - name: Download Amber NNUE + YJT1 weights
         if: steps.check.outputs.skip != 'true'
         env:
           CUSTOM_URL: ${{ inputs.amber_nnue_url }}
           CUSTOM_YJT_URL: ${{ inputs.amber_yjt1_url }}
+          BUILD_TAGS: ${{ inputs.build_tags }}
           REPO: ${{ github.repository }}
         run: |
+          if [ "$BUILD_TAGS" = "pro" ]; then
+            NNUE_NAME="yijing-pro.nnue"
+            YJT_NAME="yijing-pro.yjt1"
+          else
+            NNUE_NAME="yijing-tianshu.nnue"
+            YJT_NAME="yijing-tianshu.yjt1"
+          fi
           if [ -n "$CUSTOM_URL" ]; then
             URL="$CUSTOM_URL"
           else
-            URL="https://github.com/${REPO}/releases/download/v6.0.0/yijing-tianshu.nnue"
+            URL="https://github.com/${REPO}/releases/download/v6.0.0/${NNUE_NAME}"
           fi
           if [ -n "$CUSTOM_YJT_URL" ]; then
             YJT_URL="$CUSTOM_YJT_URL"
           else
-            YJT_URL="https://github.com/${REPO}/releases/download/v6.0.0/yijing-tianshu.yjt1"
+            YJT_URL="https://github.com/${REPO}/releases/download/v6.0.0/${YJT_NAME}"
           fi
           echo "Downloading Amber NNUE from: $URL"
-          curl -fSL "$URL" -o "$RUNNER_TEMP/yijing-tianshu.nnue"
+          curl -fSL "$URL" -o "$RUNNER_TEMP/$NNUE_NAME"
           echo "Downloading Amber YJT1 from: $YJT_URL"
-          curl -fSL "$YJT_URL" -o "$RUNNER_TEMP/yijing-tianshu.yjt1"
-          ls -lh "$RUNNER_TEMP/yijing-tianshu.nnue" "$RUNNER_TEMP/yijing-tianshu.yjt1"
+          curl -fSL "$YJT_URL" -o "$RUNNER_TEMP/$YJT_NAME"
+          echo "AMBER_NNUE_FILE=$RUNNER_TEMP/$NNUE_NAME" >> "$GITHUB_ENV"
+          ls -lh "$RUNNER_TEMP/$NNUE_NAME" "$RUNNER_TEMP/$YJT_NAME"
           # Verify engine auto-loads both NNUE and YJT1 threat tower
           UCI_OUT=$(printf "uci\nquit\n" | "$RUNNER_TEMP/yijing-engine")
           echo "$UCI_OUT" | grep "info string"
           echo "$UCI_OUT" | grep -q "YJT1=" || { echo "ERROR: YJT1 threat tower not loaded!"; exit 1; }
-          echo "$UCI_OUT" | grep -q "yijing-tianshu.yjt1" || { echo "ERROR: unexpected YJT1 source!"; exit 1; }
+          echo "$UCI_OUT" | grep -q "$YJT_NAME" || { echo "ERROR: unexpected YJT1 source!"; exit 1; }
 
       - name: Download & extract Pikafish 2026-09-06
         if: steps.check.outputs.skip != 'true'
@@ -180,7 +208,9 @@ jobs:
             --shard "${{ matrix.shard }}" \
             --shards "${{ inputs.shards || '20' }}" \
             --amber-exe "$RUNNER_TEMP/yijing-engine" \
-            --amber-nnue "$RUNNER_TEMP/yijing-tianshu.nnue" \
+            --amber-nnue "$AMBER_NNUE_FILE" \
+            --mode "${{ inputs.mode || 'dagger' }}" \
+            --selfplay-nodes "${{ inputs.selfplay_nodes || '15000' }}" \
             --pikafish-exe "$PIKA_EXE" \
             --pikafish-nnue "$PIKA_NNUE" \
             --blacklist "$BLACKLIST" \
