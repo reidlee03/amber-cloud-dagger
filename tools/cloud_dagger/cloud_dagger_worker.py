@@ -471,6 +471,7 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
 
     deadline = time.monotonic() + cfg["play_minutes"] * 60.0
     max_store = cfg["max_store"]
+    is_balanced = (cfg.get("mode", "dagger") == "balanced")
     candidates: Dict[str, Dict] = {}
     stats = _new_stats()
 
@@ -478,7 +479,7 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
         game_idx = 0
         while time.monotonic() < deadline:
             game_idx += 1
-            is_handicap = (rng.random() < 0.60)
+            is_handicap = (rng.random() < (0.15 if is_balanced else 0.60))
             amber_is_red = (game_idx % 2 == 0)
 
             try:
@@ -487,15 +488,17 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                     pika.newgame()
 
                 board = SimpleBoard(START_FEN)
-                open_plies = rng.randint(6, 8)
+                open_plies = rng.randint(4, 12) if is_balanced else rng.randint(6, 8)
+                open_mpv = 5 if is_balanced else 4
+                open_margin = 90 if is_balanced else 60
                 bad_opening = False
                 for _ in range(open_plies):
-                    bm, entries = amber.search(board.to_fen(), depth=4, multipv=4, timeout=15.0)
+                    bm, entries = amber.search(board.to_fen(), depth=4, multipv=open_mpv, timeout=15.0)
                     if bm in ("(none)", "0000", "null") or not entries:
                         bad_opening = True
                         break
                     best_cp = entries[0]["cp"]
-                    good_moves = [e["move"] for e in entries if e["move"] and best_cp - e["cp"] <= 60]
+                    good_moves = [e["move"] for e in entries if e["move"] and best_cp - e["cp"] <= open_margin]
                     mv = rng.choice(good_moves) if good_moves else bm
                     board.make_move(mv)
                 if bad_opening or board.key() in blacklist:
@@ -507,8 +510,11 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                 high_score_streak = 0
                 last_high_sign = 0
                 result_code = 0  # +1 red win, -1 black win, 0 draw
+                max_ply = 260 if is_balanced else 200
+                adj_cp = 1800 if is_balanced else 1500
+                adj_streak = 5 if is_balanced else 4
 
-                while ply < 200:
+                while ply < max_ply:
                     if board.is_repetition(3) or board.halfmove >= 120:
                         result_code = 0
                         break
@@ -537,14 +543,14 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                             first_blunder_recorded = True
 
                     # Adjudication for decisive games
-                    if abs(score_cp) >= 1500:
+                    if abs(score_cp) >= adj_cp:
                         sign = 1 if (score_cp > 0) == (side == "w") else -1
                         if sign == last_high_sign:
                             high_score_streak += 1
                         else:
                             last_high_sign = sign
                             high_score_streak = 1
-                        if high_score_streak >= 4:
+                        if high_score_streak >= adj_streak:
                             result_code = sign
                             break
                     else:
@@ -553,14 +559,16 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
 
                     in_check = board.is_in_check()
                     captured = board.make_move(bm)
+                    min_ply = 8 if is_balanced else 10
+                    side_ok = True if is_balanced else is_amber_turn
                     # Record the position *before* the move if it was quiet & non-check & non-capture
                     if (
-                        ply >= 10
+                        ply >= min_ply
                         and not in_check
                         and not captured
                         and not is_mate
                         and abs(score_cp) <= 2200
-                        and is_amber_turn
+                        and side_ok
                         and fen_key(fen) not in blacklist
                     ):
                         static_cp = amber.eval_static(fen, timeout=5.0)
@@ -583,13 +591,22 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                             fk = fen_key(fen)
                             if fk not in candidates:
                                 store = False
-                                if is_hard:
-                                    if len(candidates) < max_store:
+                                if is_balanced:
+                                    keep_prob = 1.0 if b <= 2 else (0.85 if b <= 4 else 0.55)
+                                    if len(candidates) < max_store and rng.random() < keep_prob:
                                         store = True
-                                        stats["hard_found"] += 1
-                                elif rng.random() < 0.25 and len(candidates) < int(max_store * 0.8):
-                                    store = True
-                                    stats["normal_sampled"] += 1
+                                        if is_hard:
+                                            stats["hard_found"] += 1
+                                        else:
+                                            stats["normal_sampled"] += 1
+                                else:
+                                    if is_hard:
+                                        if len(candidates) < max_store:
+                                            store = True
+                                            stats["hard_found"] += 1
+                                    elif rng.random() < 0.25 and len(candidates) < int(max_store * 0.8):
+                                        store = True
+                                        stats["normal_sampled"] += 1
                                 if store:
                                     candidates[fk] = {
                                         "fen": fen,
@@ -734,6 +751,7 @@ def main() -> None:
     ap.add_argument("--amber-handicap-nodes", type=int, default=20000)
     ap.add_argument("--pika-handicap-nodes", type=int, default=8000)
     ap.add_argument("--selfplay-nodes", type=int, default=15000)
+    ap.add_argument("--mode", choices=["dagger", "balanced"], default="dagger")
     ap.add_argument("--seed", type=int, default=20261228)
     args = ap.parse_args()
 
@@ -762,6 +780,7 @@ def main() -> None:
             "amber_handicap_nodes": args.amber_handicap_nodes,
             "pika_handicap_nodes": args.pika_handicap_nodes,
             "selfplay_nodes": args.selfplay_nodes,
+            "mode": args.mode,
         })
 
     all_cands: Dict[str, Dict] = {}
@@ -785,22 +804,50 @@ def main() -> None:
         flush=True,
     )
 
-    # Prioritize hard positions up to 80% of cap, fill remaining with normal positions
+    # Selection policy: balanced endgame-enriched quotas vs DAgger hard-priority
     rng = random.Random(args.seed + args.shard * 31337)
-    hard_list = [v for v in all_cands.values() if v["is_hard"]]
-    norm_list = [v for v in all_cands.values() if not v["is_hard"]]
-    hard_list.sort(key=lambda x: x["abs_err_cp"], reverse=True)
-    rng.shuffle(norm_list)
+    if args.mode == "balanced":
+        quotas = [0.09, 0.12, 0.12, 0.12, 0.14, 0.14, 0.14, 0.13]
+        buckets = {b: [] for b in range(8)}
+        for v in all_cands.values():
+            buckets[int(v["bucket"])].append(v)
+        selected = []
+        leftovers = {b: [] for b in range(8)}
+        for b in range(8):
+            blist = buckets[b]
+            rng.shuffle(blist)
+            q = int(round(args.max_relabel * quotas[b]))
+            selected.extend(blist[:q])
+            leftovers[b] = blist[q:]
+        idx_map = {b: 0 for b in range(8)}
+        while len(selected) < args.max_relabel:
+            added = False
+            for b in range(8):
+                if len(selected) >= args.max_relabel:
+                    break
+                bi = idx_map[b]
+                if bi < len(leftovers[b]):
+                    selected.append(leftovers[b][bi])
+                    idx_map[b] = bi + 1
+                    added = True
+            if not added:
+                break
+        rng.shuffle(selected)
+    else:
+        hard_list = [v for v in all_cands.values() if v["is_hard"]]
+        norm_list = [v for v in all_cands.values() if not v["is_hard"]]
+        hard_list.sort(key=lambda x: x["abs_err_cp"], reverse=True)
+        rng.shuffle(norm_list)
 
-    hard_cap = int(args.max_relabel * 0.80)
-    selected = hard_list[:hard_cap]
-    rem = args.max_relabel - len(selected)
-    if rem > 0:
-        selected.extend(norm_list[:rem])
-    # If still under cap, pull remaining hard positions
-    if len(selected) < args.max_relabel and len(hard_list) > hard_cap:
-        extra = args.max_relabel - len(selected)
-        selected.extend(hard_list[hard_cap:hard_cap + extra])
+        hard_cap = int(args.max_relabel * 0.80)
+        selected = hard_list[:hard_cap]
+        rem = args.max_relabel - len(selected)
+        if rem > 0:
+            selected.extend(norm_list[:rem])
+        # If still under cap, pull remaining hard positions
+        if len(selected) < args.max_relabel and len(hard_list) > hard_cap:
+            extra = args.max_relabel - len(selected)
+            selected.extend(hard_list[hard_cap:hard_cap + extra])
 
     print(
         f"[Shard {args.shard}] Phase B: relabeling {len(selected)} positions with Pikafish "
