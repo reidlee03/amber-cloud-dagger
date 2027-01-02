@@ -51,6 +51,14 @@ on:
         description: "Optional Go build tags (e.g. 'pro' for 768-wide Amber pro)"
         required: false
         default: ""
+      quiet_relabel:
+        description: "Filter out non-quiet positions where Pikafish bestmove is a capture or in check"
+        required: false
+        default: "false"
+      endgame_ratio:
+        description: "Fraction of balanced games starting from endgame seeds"
+        required: false
+        default: "0.20"
 
 jobs:
   mine:
@@ -204,6 +212,13 @@ jobs:
           elif [ -f "datasets/benchmarks/openings.json" ]; then
             BLACKLIST="datasets/benchmarks/openings.json"
           fi
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.quiet_relabel }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --quiet-relabel"
+          fi
+          if [ -f "benchmarks/endgame_seeds_bal_v2.json" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --endgame-seeds benchmarks/endgame_seeds_bal_v2.json --endgame-ratio ${{ inputs.endgame_ratio || '0.20' }}"
+          fi
           python3 tools/cloud_dagger/cloud_dagger_worker.py \
             --shard "${{ matrix.shard }}" \
             --shards "${{ inputs.shards || '20' }}" \
@@ -220,7 +235,8 @@ jobs:
             --max-relabel "${{ inputs.max_relabel_per_shard || '55000' }}" \
             --relabel-nodes "${{ inputs.relabel_nodes || '40000' }}" \
             --max-relabel-minutes "${{ inputs.max_relabel_minutes || '210' }}" \
-            --seed "${{ inputs.seed || '20261229' }}"
+            --seed "${{ inputs.seed || '20261229' }}" \
+            $EXTRA_FLAGS
 
       - name: Upload shard artifact
         if: steps.check.outputs.skip != 'true'
