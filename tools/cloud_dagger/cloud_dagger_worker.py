@@ -420,6 +420,18 @@ class UCIEngine:
 # Phase A: Self-play & Handicap Mining
 # ---------------------------------------------------------------------------
 
+def is_capture_uci(fen: str, uci: str) -> bool:
+    """Return True if the destination square of `uci` is occupied in `fen`."""
+    if not uci or len(uci) < 4:
+        return False
+    try:
+        board = SimpleBoard(fen)
+        r2, c2 = board._parse_sq(uci[2:4])
+        return bool(board.grid[r2][c2])
+    except Exception:
+        return False
+
+
 def _new_stats() -> Dict:
     return {
         "games_total": 0,
@@ -472,6 +484,8 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
     deadline = time.monotonic() + cfg["play_minutes"] * 60.0
     max_store = cfg["max_store"]
     is_balanced = (cfg.get("mode", "dagger") == "balanced")
+    endgame_seeds = cfg.get("endgame_seeds") or []
+    endgame_ratio = float(cfg.get("endgame_ratio", 0.20))
     candidates: Dict[str, Dict] = {}
     stats = _new_stats()
 
@@ -481,14 +495,19 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
             game_idx += 1
             is_handicap = (rng.random() < (0.15 if is_balanced else 0.60))
             amber_is_red = (game_idx % 2 == 0)
+            use_endgame = bool(is_balanced and endgame_seeds and rng.random() < endgame_ratio)
 
             try:
                 amber.newgame()
                 if is_handicap:
                     pika.newgame()
 
-                board = SimpleBoard(START_FEN)
-                open_plies = rng.randint(4, 12) if is_balanced else rng.randint(6, 8)
+                start_fen = rng.choice(endgame_seeds) if use_endgame else START_FEN
+                board = SimpleBoard(start_fen)
+                if use_endgame:
+                    open_plies = rng.randint(1, 3)
+                else:
+                    open_plies = rng.randint(4, 12) if is_balanced else rng.randint(6, 8)
                 open_mpv = 5 if is_balanced else 4
                 open_margin = 90 if is_balanced else 60
                 bad_opening = False
@@ -510,8 +529,7 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                 high_score_streak = 0
                 last_high_sign = 0
                 result_code = 0  # +1 red win, -1 black win, 0 draw
-                max_ply = 260 if is_balanced else 200
-                adj_cp = 1800 if is_balanced else 1500
+                max_ply = 320 if is_balanced else 200
                 adj_streak = 5 if is_balanced else 4
 
                 while ply < max_ply:
@@ -542,7 +560,11 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
                             stats["first_blunder_plies"].append(ply)
                             first_blunder_recorded = True
 
-                    # Adjudication for decisive games
+                    # Adjudication for decisive games (play out endgames further when <= 14 pieces)
+                    if is_balanced:
+                        adj_cp = 2200 if board.piece_count() <= 14 else 1800
+                    else:
+                        adj_cp = 1500
                     if abs(score_cp) >= adj_cp:
                         sign = 1 if (score_cp > 0) == (side == "w") else -1
                         if sign == last_high_sign:
@@ -559,7 +581,7 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
 
                     in_check = board.is_in_check()
                     captured = board.make_move(bm)
-                    min_ply = 8 if is_balanced else 10
+                    min_ply = 2 if use_endgame else (8 if is_balanced else 10)
                     side_ok = True if is_balanced else is_amber_turn
                     # Record the position *before* the move if it was quiet & non-check & non-capture
                     if (
@@ -660,10 +682,10 @@ def phase_a_worker(cfg: Dict) -> Tuple[List[Dict], Dict]:
 # Phase B: High-depth Pikafish relabeling
 # ---------------------------------------------------------------------------
 
-def phase_b_worker(cfg: Dict) -> List[Dict]:
+def phase_b_worker(cfg: Dict) -> Tuple[List[Dict], int]:
     items = cfg["items"]
     if not items:
-        return []
+        return [], 0
     pika_opts = {
         "Threads": "1",
         "Hash": "32",
@@ -678,6 +700,8 @@ def phase_b_worker(cfg: Dict) -> List[Dict]:
 
     pika = UCIEngine(cfg["pikafish_exe"], pika_opts, label="pikafish-relabel")
     rows: List[Dict] = []
+    skipped_quiet = 0
+    quiet_relabel = bool(cfg.get("quiet_relabel", False))
     nodes = cfg["relabel_nodes"]
     deadline = cfg.get("relabel_deadline", 0.0)
     try:
@@ -689,6 +713,12 @@ def phase_b_worker(cfg: Dict) -> List[Dict]:
             try:
                 bm, entries = pika.search(it["fen"], nodes=nodes, timeout=25.0)
                 if not entries:
+                    continue
+                if quiet_relabel and (
+                    (bm not in ("(none)", "0000", "null") and is_capture_uci(it["fen"], bm))
+                    or SimpleBoard(it["fen"]).is_in_check()
+                ):
+                    skipped_quiet += 1
                     continue
                 e = entries[0]
                 wdl = e["wdl"] if e["wdl"] is not None else (-1, -1, -1)
@@ -711,7 +741,7 @@ def phase_b_worker(cfg: Dict) -> List[Dict]:
                     pass
     finally:
         pika.close()
-    return rows
+    return rows, skipped_quiet
 
 
 def merge_stats(stat_list: List[Dict]) -> Dict:
@@ -752,8 +782,18 @@ def main() -> None:
     ap.add_argument("--pika-handicap-nodes", type=int, default=8000)
     ap.add_argument("--selfplay-nodes", type=int, default=15000)
     ap.add_argument("--mode", choices=["dagger", "balanced"], default="dagger")
+    ap.add_argument("--quiet-relabel", action="store_true", help="Drop positions where Pikafish bestmove is a capture or side is in check")
+    ap.add_argument("--endgame-seeds", default="", help="Optional JSON list of balanced endgame FEN seeds")
+    ap.add_argument("--endgame-ratio", type=float, default=0.20, help="Fraction of balanced games starting from endgame seeds")
     ap.add_argument("--seed", type=int, default=20261228)
     args = ap.parse_args()
+
+    endgame_seeds: List[str] = []
+    if args.endgame_seeds and Path(args.endgame_seeds).exists():
+        raw_eg = json.loads(Path(args.endgame_seeds).read_text(encoding="utf-8"))
+        if isinstance(raw_eg, list):
+            endgame_seeds = [str(x) for x in raw_eg if x]
+        print(f"[Shard {args.shard}] Loaded {len(endgame_seeds)} endgame seeds (ratio={args.endgame_ratio:.2f})", flush=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -781,6 +821,8 @@ def main() -> None:
             "pika_handicap_nodes": args.pika_handicap_nodes,
             "selfplay_nodes": args.selfplay_nodes,
             "mode": args.mode,
+            "endgame_seeds": endgame_seeds,
+            "endgame_ratio": args.endgame_ratio,
         })
 
     all_cands: Dict[str, Dict] = {}
@@ -807,7 +849,7 @@ def main() -> None:
     # Selection policy: balanced endgame-enriched quotas vs DAgger hard-priority
     rng = random.Random(args.seed + args.shard * 31337)
     if args.mode == "balanced":
-        quotas = [0.09, 0.12, 0.12, 0.12, 0.14, 0.14, 0.14, 0.13]
+        quotas = [0.14, 0.16, 0.14, 0.12, 0.12, 0.11, 0.11, 0.10]
         buckets = {b: [] for b in range(8)}
         for v in all_cands.values():
             buckets[int(v["bucket"])].append(v)
@@ -867,17 +909,21 @@ def main() -> None:
             "pikafish_nnue": args.pikafish_nnue,
             "relabel_nodes": args.relabel_nodes,
             "relabel_deadline": relabel_deadline,
+            "quiet_relabel": args.quiet_relabel,
         }
         for ch in chunks
     ]
 
     relabeled: List[Dict] = []
+    pika_capture_skipped = 0
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
-        for res in ex.map(phase_b_worker, b_cfgs):
-            relabeled.extend(res)
+        for res_rows, res_skip in ex.map(phase_b_worker, b_cfgs):
+            relabeled.extend(res_rows)
+            pika_capture_skipped += res_skip
 
     t_b = time.time() - t_b0
-    print(f"[Shard {args.shard}] Phase B done in {t_b:.1f}s: relabeled={len(relabeled)}", flush=True)
+    stats["pika_capture_skipped"] = pika_capture_skipped
+    print(f"[Shard {args.shard}] Phase B done in {t_b:.1f}s: relabeled={len(relabeled)} pika_capture_skipped={pika_capture_skipped}", flush=True)
 
     schema = pa.schema([
         ("fen", pa.string()),
